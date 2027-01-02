@@ -1,0 +1,126 @@
+# ROTES security gate: seven backend holes (audit-kb AKB-007 items 03-09, 21-23).
+# Master copy: roman/audit-kb tools/semgrep/rotes.yml — change it there, then copy into the repos.
+# A justified exception: `// nosemgrep: <rule-id>` with the reason on the same line or above.
+rules:
+  - id: rotes-sql-from-request
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: SQL text is built from request data. Use bound parameters ($1 / ?) and a whitelist for identifiers.
+    metadata: {cwe: CWE-89, akb: AKB-007/09}
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.body
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.headers
+              - pattern: await $REQ.json()
+          - metavariable-regex: {metavariable: $REQ, regex: '^(\w+\.)?(req|request)$'}
+      - pattern: $URL.searchParams.get(...)
+      - patterns:
+          - pattern: $FORM.get(...)
+          - metavariable-regex: {metavariable: $FORM, regex: '^(form|formData|fd|data)$'}
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.$M($SQL, ...)
+          - metavariable-regex: {metavariable: $M, regex: '^(query|prepare|raw|unsafe|\$queryRawUnsafe|\$executeRawUnsafe)$'}
+          - focus-metavariable: $SQL
+      - patterns:   # exec is also a RegExp method, so here the receiver must look like a database
+          - pattern: $DB.exec($SQL, ...)
+          - metavariable-regex: {metavariable: $DB, regex: '(?i)^(.*\.)?(db|database|sqlite|client|pool|conn|connection|tx)$'}
+          - focus-metavariable: $SQL
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+  - id: rotes-mass-assignment
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: The whole request body is merged or stored. Pick the allowed fields by name, or close the schema (additionalProperties false / .strict()).
+    metadata: {cwe: CWE-915, akb: AKB-007/21}
+    patterns:
+      - pattern-either:
+          - pattern: Object.assign($ROW, ..., $REQ.body, ...)
+          - pattern: "{..., ...$ROW, ...$REQ.body, ...}"
+          - pattern: $DB.insert(...).values($REQ.body)
+          - pattern: $DB.update(...).set($REQ.body)
+          - pattern: "$DB.create({..., data: $REQ.body, ...})"
+          - pattern: "$DB.update({..., data: $REQ.body, ...})"
+          - pattern: $DB.create($REQ.body)
+          - pattern: $DB.updateOne($Q, $REQ.body)
+      - metavariable-regex: {metavariable: $REQ, regex: '^(\w+\.)?(req|request)$'}
+  - id: rotes-unsafe-deserialization-js
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Unsafe deserialization or code execution from data. Use JSON.parse plus a schema.
+    metadata: {cwe: CWE-502, akb: AKB-007/22}
+    pattern-either:
+      - patterns:
+          - pattern: $S.unserialize(...)
+      - patterns:
+          - pattern-either:
+              - pattern: $V.deserialize($DATA)
+          - metavariable-regex: {metavariable: $V, regex: '^(v8|serialize|nodeSerialize)$'}
+      - patterns:
+          - pattern-either:
+              - pattern: eval($CODE)
+              - pattern: new Function(..., $CODE)
+          - pattern-not: eval("...")
+          - pattern-not: new Function(..., "...")
+  - id: rotes-unsafe-deserialization-python
+    languages: [python]
+    severity: ERROR
+    message: pickle / yaml.load execute code from the file. Use json or yaml.safe_load.
+    metadata: {cwe: CWE-502, akb: AKB-007/22}
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+      - pattern: dill.loads(...)
+      - patterns:
+          - pattern: yaml.load(...)
+          - pattern-not: yaml.load(..., Loader=yaml.SafeLoader)
+          - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader)
+  - id: rotes-unsafe-deserialization-php
+    languages: [php]
+    severity: ERROR
+    message: unserialize() on data can create arbitrary objects. Use json_decode.
+    metadata: {cwe: CWE-502, akb: AKB-007/22}
+    patterns:
+      - pattern: unserialize(...)
+      - pattern-not: "unserialize($X, ['allowed_classes' => false])"
+  - id: rotes-secret-field-in-response
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A secret field or a whole database row goes into the response. List the public fields by name.
+    metadata: {cwe: CWE-200, akb: AKB-007/23}
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: "$R.send({..., $K: $V, ...})"
+              - pattern: "$R.json({..., $K: $V, ...})"
+              - pattern: "Response.json({..., $K: $V, ...}, ...)"
+          - metavariable-regex: {metavariable: $K, regex: '^(password_hash|passwordHash|password_digest|totp_secret|totpSecret|token_hash|tokenHash|failed_logins)$'}
+      - patterns:
+          - pattern-either:
+              - pattern: $R.send(await $DB.$M($SQL, ...))
+              - pattern: $R.json(await $DB.$M($SQL, ...))
+          - metavariable-regex: {metavariable: $SQL, regex: '(?is).*(select\s+\*\s+from|returning\s+\*).*'}
+  - id: rotes-xss-request-to-html
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data is written as HTML without escaping. Use textContent or an escaping helper.
+    metadata: {cwe: CWE-79, akb: AKB-007/07}
+    patterns:
+      - pattern-either:
+          - pattern: $EL.innerHTML = $REQ.$F
+          - pattern: $EL.insertAdjacentHTML($P, $REQ.$F)
+          - pattern: "$EL.innerHTML = `...${$REQ.$F}...`"
+      - metavariable-regex: {metavariable: $F, regex: '^(body|query|params|comment|message|name|text|nickname|title|description|notes)$'}
+  - id: rotes-jsonld-unescaped
+    languages: [generic]
+    severity: ERROR
+    message: JSON.stringify inside a script tag does not escape "</script>". Replace "<" with "\u003c" first.
+    metadata: {cwe: CWE-79, akb: AKB-007/07}
+    paths: {include: ['*.astro', '*.html']}
+    pattern-regex: 'set:html=\{JSON\.stringify\([^()}]*\)\}'

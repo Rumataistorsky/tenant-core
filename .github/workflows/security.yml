@@ -1,0 +1,40 @@
+# Security gate: Semgrep (own rules + OWASP packs, severity ERROR) and gitleaks over the full history of the checked commit (HEAD: a persistent runner keeps stale refs of other PRs).
+# Rules: .semgrep/rotes.yml — master copy in roman/audit-kb tools/semgrep/. An exception is written next to the code:
+# `// nosemgrep: <rule-id>` with the reason; a false gitleaks hit goes to .gitleaksignore (fingerprint).
+name: security
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - name: own rules (the seven backend holes)
+        run: >-
+          docker run --rm -v "$PWD:/src:ro" -w /src semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+          semgrep scan --metrics=off --disable-version-check --error --config .semgrep/rotes.yml --exclude .semgrep .
+      - name: OWASP packs (ERROR blocks; an unreachable registry only warns)
+        run: |
+          rc=0
+          docker run --rm -v "$PWD:/src:ro" -w /src semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            semgrep scan --metrics=off --disable-version-check --error --severity ERROR \
+            --config p/owasp-top-ten --config p/javascript --config p/typescript --config p/nodejs --config p/sql-injection --config p/xss \
+            --exclude .semgrep --exclude test --exclude tests . || rc=$?
+          if [ "$rc" -eq 1 ]; then exit 1; fi
+          if [ "$rc" -ne 0 ]; then echo "::warning::Semgrep registry packs did not run (exit $rc)"; fi
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.24.3@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055 detect --source /repo --log-opts=HEAD --redact --exit-code 1
